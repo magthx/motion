@@ -1,6 +1,6 @@
 // Shared types for the multi-download queue.
 
-import type { CompletePayload, ProgressPayload } from "./tauri";
+import type { CompletePayload, ProgressPayload, FormatOption } from "./tauri";
 
 export type QueueItemPhase =
   | "idle"
@@ -16,8 +16,9 @@ export interface QueueItem {
   url: string;
   phase: QueueItemPhase;
   title: string | null;
-  availableHeights: number[];
-  selectedHeight: number | null;
+  formats: FormatOption[];
+  selectedFormat: FormatOption | null;
+  isAutoSelected: boolean;
   progress: ProgressPayload | null;
   result: CompletePayload | null;
   errorMsg: string | null;

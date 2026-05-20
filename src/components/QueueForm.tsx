@@ -82,8 +82,8 @@ export function QueueForm({ queue }: Props) {
                 canRemove={canRemove}
                 onRemove={() => handleRemove(index, field.id)}
                 onProbe={(url) => queue.probeUrl(field.id, url)}
-                onSelectHeight={(h) =>
-                  queue.selectHeight(field.id, h)
+                onSelectFormat={(f) =>
+                  queue.selectFormat(field.id, f)
                 }
                 onRetry={() => queue.retryItem(field.id)}
                 queueRunning={queue.isRunning}

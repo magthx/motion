@@ -5,9 +5,21 @@ export const isTauri = typeof window !== "undefined" && typeof (window as any)._
 
 // ── Payload types (must mirror Rust event structs exactly) ────────────────────
 
+export interface FormatOption {
+  formatId: string;
+  label: string;
+  qualityNote: string;
+  height: number | null;
+  ext: string;
+  hasVideo: boolean;
+  hasAudio: boolean;
+  isCombined: boolean;
+  filesizeApprox: number | null;
+}
+
 export interface VideoInfo {
   title: string;
-  availableHeights: number[];
+  formats: FormatOption[];
 }
 
 export interface ProgressPayload {
@@ -40,15 +52,17 @@ export const fetchFormats = (url: string): Promise<VideoInfo> => {
 
 export const startDownload = (
   url: string,
-  height: number,
+  formatId: string,
   outDir: string,
+  title: string,
+  ext: string,
 ): Promise<void> => {
   if (!isTauri) {
     return Promise.reject(
       new Error("Tauri IPC is not available. Make sure you are running the desktop app, not a browser.")
     );
   }
-  return invoke("start_download", { url, height, outDir });
+  return invoke("start_download", { url, formatId, outDir, title, ext });
 };
 
 export const cancelDownload = (): Promise<void> => {

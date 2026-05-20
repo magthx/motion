@@ -20,10 +20,12 @@ pub async fn start_download(
     app: AppHandle,
     state: State<'_, DownloadState>,
     url: String,
-    height: u32,
+    format_id: String,
     out_dir: String,
+    title: String,
+    ext: String,
 ) -> Result<(), String> {
-    crate::downloader::start(app, state, url, height, out_dir)
+    crate::downloader::start(app, state, url, format_id, out_dir, title, ext)
         .await
         .map_err(|e| e.to_string())
 }

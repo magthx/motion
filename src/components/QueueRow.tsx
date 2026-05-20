@@ -6,7 +6,7 @@
 
 import { useCallback, useState, type Ref } from "react";
 import type { QueueItem } from "../lib/types";
-import type { ProgressPayload } from "../lib/tauri";
+import type { ProgressPayload, FormatOption } from "../lib/tauri";
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -19,12 +19,6 @@ function isValidUrl(str: string): boolean {
   }
 }
 
-const HEIGHT_LABELS: Record<number, string> = {
-  1080: "1080p",
-  720: "720p",
-  480: "480p",
-};
-
 // ── Inline sub-components ────────────────────────────────────────────────────
 
 function MiniSpinner() {
@@ -33,34 +27,40 @@ function MiniSpinner() {
   );
 }
 
-function ResolutionPills({
-  heights,
+function FormatPills({
+  formats,
   selected,
+  isAutoSelected,
   onSelect,
   disabled,
 }: {
-  heights: number[];
-  selected: number | null;
-  onSelect: (h: number) => void;
+  formats: FormatOption[];
+  selected: FormatOption | null;
+  isAutoSelected: boolean;
+  onSelect: (f: FormatOption) => void;
   disabled?: boolean;
 }) {
+  if (formats.length <= 1) return null;
+
   return (
-    <div className="flex items-center gap-1.5">
-      {heights.map((h) => {
-        const active = h === selected;
+    <div className="flex items-center gap-1.5 flex-wrap mt-1">
+      {formats.map((f) => {
+        const active = f.formatId === selected?.formatId;
         return (
           <button
-            key={h}
+            key={f.formatId}
             type="button"
-            onClick={() => !disabled && onSelect(h)}
+            onClick={() => !disabled && onSelect(f)}
             disabled={disabled}
+            title={f.qualityNote}
             className={`px-2.5 py-1 rounded-lg text-[10px] font-semibold transition-all duration-150 select-none ${
               active
                 ? "bg-indigo-500 text-white shadow-sm cursor-default"
                 : "bg-zinc-100 text-zinc-500 hover:bg-zinc-200/80 hover:text-zinc-700 cursor-pointer"
             } ${disabled ? "opacity-50 !cursor-not-allowed" : ""}`}
           >
-            {HEIGHT_LABELS[h] ?? `${h}p`}
+            {f.label}
+            {active && isAutoSelected && <span className="opacity-70 ml-1 font-medium">(Auto)</span>}
           </button>
         );
       })}
@@ -125,7 +125,7 @@ interface QueueRowProps {
   canRemove: boolean;
   onRemove: () => void;
   onProbe: (url: string) => void;
-  onSelectHeight: (h: number) => void;
+  onSelectFormat: (f: FormatOption) => void;
   onRetry: () => void;
   queueRunning?: boolean;
 }
@@ -138,7 +138,7 @@ export function QueueRow({
   canRemove,
   onRemove,
   onProbe,
-  onSelectHeight,
+  onSelectFormat,
   onRetry,
   queueRunning,
 }: QueueRowProps) {
@@ -327,10 +327,11 @@ export function QueueRow({
                 >
                   {item.title}
                 </p>
-                <ResolutionPills
-                  heights={item.availableHeights}
-                  selected={item.selectedHeight}
-                  onSelect={onSelectHeight}
+                <FormatPills
+                  formats={item.formats}
+                  selected={item.selectedFormat}
+                  isAutoSelected={item.isAutoSelected}
+                  onSelect={onSelectFormat}
                   disabled={queueRunning}
                 />
               </>
@@ -347,8 +348,7 @@ export function QueueRow({
                 </p>
                 <div className="flex items-center gap-1.5 shrink-0">
                   <span className="text-[10px] font-semibold text-zinc-400">
-                    {HEIGHT_LABELS[item.selectedHeight ?? 0] ??
-                      `${item.selectedHeight}p`}
+                    {item.selectedFormat?.label ?? "Unknown"}
                   </span>
                   <span className="text-[9px] font-semibold text-amber-600 bg-amber-50 border border-amber-200/60 px-1.5 py-0.5 rounded-md">
                     Queued
@@ -368,8 +368,7 @@ export function QueueRow({
                     {item.title}
                   </p>
                   <span className="text-[10px] font-semibold text-indigo-500 shrink-0">
-                    {HEIGHT_LABELS[item.selectedHeight ?? 0] ??
-                      `${item.selectedHeight}p`}
+                    {item.selectedFormat?.label ?? "Unknown"}
                   </span>
                 </div>
                 <InlineProgress progress={item.progress} />

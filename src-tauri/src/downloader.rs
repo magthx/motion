@@ -21,15 +21,6 @@ fn sidecar_dir() -> String {
         .unwrap_or_default()
 }
 
-/// Build the yt-dlp format selector for a given height cap.
-/// e.g. height=1080 → "bestvideo[height<=1080]+bestaudio/best[height<=1080]"
-fn format_selector(height: u32) -> String {
-    format!(
-        "bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={h}]+bestaudio/best[height<={h}]",
-        h = height
-    )
-}
-
 /// Parse a standard yt-dlp `[download] xx.x% of ...` progress line.
 /// Returns a ProgressPayload if the line matches, otherwise None.
 fn parse_progress(line: &str) -> Option<ProgressPayload> {
@@ -82,18 +73,48 @@ fn parse_progress(line: &str) -> Option<ProgressPayload> {
     })
 }
 
+fn sanitize_filename(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            _ => c,
+        })
+        .collect()
+}
+
+fn get_unique_path(dir: &str, title: &str, ext: &str) -> std::path::PathBuf {
+    let sanitized_title = sanitize_filename(title);
+    let mut base_path = std::path::PathBuf::from(dir);
+    base_path.push(format!("{}.{}", sanitized_title, ext));
+
+    if !base_path.exists() {
+        return base_path;
+    }
+
+    let mut counter = 2;
+    loop {
+        let mut path = std::path::PathBuf::from(dir);
+        path.push(format!("{} ({}).{}", sanitized_title, counter, ext));
+        if !path.exists() {
+            return path;
+        }
+        counter += 1;
+    }
+}
+
 pub async fn start(
     app: AppHandle,
     state: tauri::State<'_, DownloadState>,
     url: String,
-    height: u32,
+    format_id: String,
     out_dir: String,
+    title: String,
+    ext: String,
 ) -> Result<()> {
     let ffmpeg_dir = sidecar_dir();
-    let format = format_selector(height);
 
-    // Output template: save in out_dir with the video title
-    let output_template = format!("{}/%(title)s [%(height)sp].%(ext)s", out_dir);
+    let unique_path = get_unique_path(&out_dir, &title, &ext);
+    let output_template = unique_path.to_string_lossy().to_string();
 
     let (mut rx, child) = app
         .shell()
@@ -101,7 +122,7 @@ pub async fn start(
         .context("yt-dlp sidecar not found")?
         .args([
             "-f",
-            &format,
+            &format_id,
             "--merge-output-format",
             "mp4",
             "--ffmpeg-location",
@@ -125,6 +146,7 @@ pub async fn start(
 
     let app_clone = app.clone();
     let state_arc = state.0.clone();
+    let output_template_clone = output_template.clone();
 
     tokio::spawn(async move {
         let mut last_output_path: Option<String> = None;
@@ -170,7 +192,7 @@ pub async fn start(
 
                     if status.code == Some(0) {
                         let path =
-                            last_output_path.unwrap_or_else(|| "Unknown path".to_string());
+                            last_output_path.unwrap_or_else(|| output_template_clone.clone());
                         let filename = std::path::Path::new(&path)
                             .file_name()
                             .and_then(|n| n.to_str())

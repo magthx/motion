@@ -21,6 +21,7 @@ import {
   startDownload,
   selectDirectory,
   isTauri,
+  type FormatOption,
 } from "../lib/tauri";
 import type { QueueItem, QueueItemPhase } from "../lib/types";
 
@@ -37,9 +38,9 @@ interface QueueState {
 
 type QueueAction =
   | { type: "FETCH_START"; id: string; url: string }
-  | { type: "FETCH_OK"; id: string; title: string; heights: number[] }
+  | { type: "FETCH_OK"; id: string; title: string; formats: FormatOption[]; selectedFormat: FormatOption }
   | { type: "FETCH_ERR"; id: string; msg: string }
-  | { type: "SELECT_HEIGHT"; id: string; height: number }
+  | { type: "SELECT_FORMAT"; id: string; format: FormatOption }
   | { type: "REMOVE_ITEM"; id: string }
   | { type: "START_QUEUE" }
   | { type: "DOWNLOAD_START"; id: string }
@@ -81,8 +82,9 @@ function upsertFetching(
     phase: "fetching" as QueueItemPhase,
     errorMsg: null,
     title: null,
-    availableHeights: [],
-    selectedHeight: null,
+    formats: [],
+    selectedFormat: null,
+    isAutoSelected: false,
     progress: null,
     result: null,
   };
@@ -98,8 +100,9 @@ function upsertFetching(
       url,
       phase: "fetching",
       title: null,
-      availableHeights: [],
-      selectedHeight: null,
+      formats: [],
+      selectedFormat: null,
+      isAutoSelected: false,
       progress: null,
       result: null,
       errorMsg: null,
@@ -108,6 +111,30 @@ function upsertFetching(
 }
 
 // ── Reducer ──────────────────────────────────────────────────────────────────
+
+function determineBestFormat(formats: FormatOption[], preferredHeight: number | null): FormatOption {
+  if (formats.length === 0) throw new Error("No formats");
+  if (preferredHeight === null) return formats[0]; // best available
+
+  // 1. Exact match
+  const exact = formats.find(f => f.height === preferredHeight);
+  if (exact) return exact;
+
+  // 2. Closest lower quality
+  const lower = formats
+    .filter(f => f.height !== null && f.height < preferredHeight)
+    .sort((a, b) => (b.height as number) - (a.height as number));
+  if (lower.length > 0) return lower[0];
+
+  // 3. Closest higher quality
+  const higher = formats
+    .filter(f => f.height !== null && f.height > preferredHeight)
+    .sort((a, b) => (a.height as number) - (b.height as number));
+  if (higher.length > 0) return higher[0];
+
+  // 4. Fallback to best available
+  return formats[0];
+}
 
 function reducer(state: QueueState, action: QueueAction): QueueState {
   switch (action.type) {
@@ -126,8 +153,9 @@ function reducer(state: QueueState, action: QueueAction): QueueState {
         items: updateItem(state.items, action.id, {
           phase,
           title: action.title,
-          availableHeights: action.heights,
-          selectedHeight: action.heights[0] ?? null,
+          formats: action.formats,
+          selectedFormat: action.selectedFormat,
+          isAutoSelected: true,
         }),
       };
     }
@@ -142,11 +170,12 @@ function reducer(state: QueueState, action: QueueAction): QueueState {
       };
 
     // ── Per-item controls ────────────────────────────────────────────────
-    case "SELECT_HEIGHT":
+    case "SELECT_FORMAT":
       return {
         ...state,
         items: updateItem(state.items, action.id, {
-          selectedHeight: action.height,
+          selectedFormat: action.format,
+          isAutoSelected: false,
         }),
       };
 
@@ -288,7 +317,7 @@ export function useQueue() {
   // ── Start a single download (called by the queue runner) ───────────────
   const startItemDownload = useCallback(
     async (item: QueueItem) => {
-      if (!item.selectedHeight) return;
+      if (!item.selectedFormat) return;
 
       dispatch({ type: "DOWNLOAD_START", id: item.id });
 
@@ -318,7 +347,13 @@ export function useQueue() {
         unlistenRef.current = [unProg, unComp, unErr];
 
         const outDir = state.saveDir || (await getDownloadsDir());
-        await startDownload(item.url, item.selectedHeight, outDir);
+        await startDownload(
+          item.url,
+          item.selectedFormat.formatId,
+          outDir,
+          item.title || "Unknown Video",
+          item.selectedFormat.ext
+        );
       } catch (e) {
         releaseListeners();
         dispatch({ type: "DOWNLOAD_ERROR", msg: String(e) });
@@ -355,18 +390,22 @@ export function useQueue() {
     dispatch({ type: "FETCH_START", id, url });
     try {
       const info = await fetchFormats(url);
-      if (info.availableHeights.length === 0) {
+      if (info.formats.length === 0) {
         dispatch({
           type: "FETCH_ERR",
           id,
-          msg: "No supported video resolutions found.",
+          msg: "No supported media formats found.",
         });
       } else {
+        const rawPref = localStorage.getItem("motion_preferred_height");
+        const prefHeight = rawPref ? parseInt(rawPref, 10) : null;
+        const selectedFormat = determineBestFormat(info.formats, prefHeight);
         dispatch({
           type: "FETCH_OK",
           id,
           title: info.title,
-          heights: info.availableHeights,
+          formats: info.formats,
+          selectedFormat,
         });
       }
     } catch (e) {
@@ -374,8 +413,11 @@ export function useQueue() {
     }
   }, []);
 
-  const selectHeight = useCallback((id: string, height: number) => {
-    dispatch({ type: "SELECT_HEIGHT", id, height });
+  const selectFormat = useCallback((id: string, format: FormatOption) => {
+    if (format.height !== null) {
+      localStorage.setItem("motion_preferred_height", format.height.toString());
+    }
+    dispatch({ type: "SELECT_FORMAT", id, format });
   }, []);
 
   const removeItem = useCallback((id: string) => {
@@ -390,18 +432,22 @@ export function useQueue() {
       dispatch({ type: "FETCH_START", id, url: item.url });
       try {
         const info = await fetchFormats(item.url);
-        if (info.availableHeights.length === 0) {
+        if (info.formats.length === 0) {
           dispatch({
             type: "FETCH_ERR",
             id,
-            msg: "No supported video resolutions found.",
+            msg: "No supported media formats found.",
           });
         } else {
+          const rawPref = localStorage.getItem("motion_preferred_height");
+          const prefHeight = rawPref ? parseInt(rawPref, 10) : null;
+          const selectedFormat = determineBestFormat(info.formats, prefHeight);
           dispatch({
             type: "FETCH_OK",
             id,
             title: info.title,
-            heights: info.availableHeights,
+            formats: info.formats,
+            selectedFormat,
           });
         }
       } catch (e) {
@@ -460,7 +506,7 @@ export function useQueue() {
 
     getItem,
     probeUrl,
-    selectHeight,
+    selectFormat,
     removeItem,
     retryItem,
     startQueue,
