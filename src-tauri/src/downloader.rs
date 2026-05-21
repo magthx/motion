@@ -1,8 +1,10 @@
 // Spawns a yt-dlp download process, tails stdout for progress lines,
 // emits Tauri events to the frontend, and supports cancellation.
+// Logging is throttled to reduce console spam in production.
 
 use anyhow::{Context, Result};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_shell::{process::CommandEvent, ShellExt};
 
@@ -20,6 +22,12 @@ fn sidecar_dir() -> String {
         .and_then(|p| p.parent().map(|d| d.to_string_lossy().into_owned()))
         .unwrap_or_default()
 }
+
+/// Minimum interval between progress event emissions (milliseconds).
+const PROGRESS_THROTTLE_MS: u128 = 1500;
+
+/// Minimum percentage change to force an immediate update regardless of time.
+const PROGRESS_PERCENT_THRESHOLD: f64 = 5.0;
 
 /// Parse a standard yt-dlp `[download] xx.x% of ...` progress line.
 /// Returns a ProgressPayload if the line matches, otherwise None.
@@ -102,6 +110,26 @@ fn get_unique_path(dir: &str, title: &str, ext: &str) -> std::path::PathBuf {
     }
 }
 
+/// Determines whether a progress event should be emitted based on
+/// time elapsed and percentage delta since the last emission.
+fn should_emit_progress(
+    payload: &ProgressPayload,
+    last_emitted_pct: f64,
+    last_emitted_at: Instant,
+) -> bool {
+    // Always emit completion (100%).
+    if payload.percent >= 100.0 {
+        return true;
+    }
+    // Emit if percentage jumped significantly.
+    let pct_delta = (payload.percent - last_emitted_pct).abs();
+    if pct_delta >= PROGRESS_PERCENT_THRESHOLD {
+        return true;
+    }
+    // Emit if enough time has elapsed.
+    last_emitted_at.elapsed().as_millis() >= PROGRESS_THROTTLE_MS
+}
+
 pub async fn start(
     app: AppHandle,
     state: tauri::State<'_, DownloadState>,
@@ -152,36 +180,77 @@ pub async fn start(
         let mut last_output_path: Option<String> = None;
         let mut error_lines: Vec<String> = Vec::new();
 
+        // Throttle state for progress events.
+        let mut last_emitted_pct: f64 = -1.0;
+        let mut last_emitted_at = Instant::now();
+        // Throttle state for console logging (separate, can be more aggressive).
+        let mut last_logged_at = Instant::now();
+
         while let Some(event) = rx.recv().await {
             match event {
                 CommandEvent::Stdout(bytes) => {
                     let line = String::from_utf8_lossy(&bytes);
                     let line_trimmed = line.trim();
-                    if !line_trimmed.is_empty() {
-                        println!("[yt-dlp stdout] {}", line_trimmed);
+                    if line_trimmed.is_empty() {
+                        continue;
                     }
 
-                    // Capture the output path from yt-dlp's "[Merger] Merging …" or "[download] Destination: …" lines
+                    // Capture the output path from yt-dlp status lines.
                     if line_trimmed.contains("[Merger] Merging formats into") {
-                        if let Some(path) = extract_path(line_trimmed, "[Merger] Merging formats into") {
+                        if let Some(path) =
+                            extract_path(line_trimmed, "[Merger] Merging formats into")
+                        {
                             last_output_path = Some(path);
                         }
                     } else if line_trimmed.starts_with("[download] Destination:") {
-                        if let Some(path) = extract_path(line_trimmed, "[download] Destination:") {
+                        if let Some(path) =
+                            extract_path(line_trimmed, "[download] Destination:")
+                        {
                             last_output_path = Some(path);
                         }
                     }
 
+                    // Try to parse progress; throttle both events and console output.
                     if let Some(payload) = parse_progress(line_trimmed) {
-                        app_clone.emit("download:progress", payload).ok();
+                        if should_emit_progress(&payload, last_emitted_pct, last_emitted_at) {
+                            // Log to console at most once per throttle interval.
+                            if last_logged_at.elapsed().as_millis() >= PROGRESS_THROTTLE_MS {
+                                println!(
+                                    "[yt-dlp] {:.1}% | {} | speed {} | ETA {}",
+                                    payload.percent, payload.total, payload.speed, payload.eta
+                                );
+                                last_logged_at = Instant::now();
+                            }
+                            last_emitted_pct = payload.percent;
+                            last_emitted_at = Instant::now();
+                            app_clone.emit("download:progress", payload).ok();
+                        }
+                    } else {
+                        // Non-progress stdout: only log important state changes.
+                        // Filter out noisy fragment/download lines, keep phase transitions.
+                        let dominated_by_noise = line_trimmed.starts_with("[download] Downloading")
+                            || line_trimmed.starts_with("[download]  ")
+                            || line_trimmed.starts_with("[dashsegments]")
+                            || line_trimmed.starts_with("[hlsnative]")
+                            || line_trimmed.contains("fragment");
+                        if !dominated_by_noise {
+                            println!("[yt-dlp] {}", line_trimmed);
+                        }
                     }
                 }
                 CommandEvent::Stderr(bytes) => {
                     let line = String::from_utf8_lossy(&bytes);
                     let line_trimmed = line.trim();
                     if !line_trimmed.is_empty() {
-                        eprintln!("[yt-dlp stderr] {}", line_trimmed);
-                        error_lines.push(line_trimmed.to_string());
+                        // Only store errors for final report; skip verbose warnings.
+                        let is_warning = line_trimmed.starts_with("WARNING:");
+                        if !is_warning {
+                            error_lines.push(line_trimmed.to_string());
+                        }
+                        // Log errors sparingly — only actual errors, not warnings.
+                        if line_trimmed.starts_with("ERROR:") {
+                            eprintln!("[yt-dlp error] {}", line_trimmed);
+                        }
                     }
                 }
                 CommandEvent::Terminated(status) => {
@@ -199,6 +268,8 @@ pub async fn start(
                             .unwrap_or("video.mp4")
                             .to_string();
 
+                        println!("[yt-dlp] Download complete: {}", filename);
+
                         app_clone
                             .emit("download:complete", CompletePayload { path, filename })
                             .ok();
@@ -209,9 +280,11 @@ pub async fn start(
                         } else {
                             // Filter or truncate to keep it clean, or join last few lines
                             let len = error_lines.len();
-                            let start = if len > 5 { len - 5 } else { 0 };
+                            let start = if len > 3 { len - 3 } else { 0 };
                             error_lines[start..].join("\n")
                         };
+
+                        eprintln!("[yt-dlp] Failed (exit {:?}): {}", status.code, err_msg);
 
                         app_clone
                             .emit(
