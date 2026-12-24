@@ -1,268 +1,190 @@
-// Runs yt-dlp to extract available video formats for a URL.
-// Returns a list of normalised FormatOption objects that the frontend
-// can render directly — no YouTube-specific assumptions.
+//! Probes a URL: a video's resolutions, or a playlist's entries. The probe JSON is
+//! kept so the download does not have to analyse the page a second time.
 
-use anyhow::{Context, Result};
-use serde::Deserialize;
-use std::collections::BTreeMap;
-use tauri::AppHandle;
-use tauri_plugin_shell::ShellExt;
+use std::path::PathBuf;
 
-// ── Raw yt-dlp JSON structs ──────────────────────────────────────────────────
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager};
 
-#[derive(Debug, Deserialize)]
+use crate::deps;
+
+/// Longest playlist added to the queue ("Mix" lists never end).
+const PLAYLIST_LIMIT: &str = "200";
+
+#[derive(Deserialize)]
 struct YtFormat {
-    format_id: Option<String>,
-    height: Option<u64>,
-    ext: Option<String>,
+    height: Option<u32>,
     vcodec: Option<String>,
-    acodec: Option<String>,
-    tbr: Option<f64>,
-    abr: Option<f64>,
-    filesize: Option<u64>,
-    filesize_approx: Option<u64>,
-    #[allow(dead_code)]
-    format_note: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct YtInfo {
+#[derive(Deserialize)]
+struct YtThumbnail {
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct YtEntry {
+    url: Option<String>,
     title: Option<String>,
-    formats: Option<Vec<YtFormat>>,
+    #[serde(flatten)]
+    meta: YtMeta,
 }
 
-// ── Public output types ──────────────────────────────────────────────────────
-
-/// A single downloadable quality option presented to the user.
-#[derive(Debug, serde::Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct FormatOption {
-    /// The yt-dlp `-f` expression: a single format ID ("22") or a
-    /// video+audio pair ("137+140").
-    pub format_id: String,
-    /// Human-readable label for the pill button: "1080p", "720p", "Best", …
-    pub label: String,
-    /// Secondary quality tag: "Full HD", "HD", "SD", …
-    pub quality_note: String,
-    pub height: Option<u32>,
-    pub ext: String,
-    pub has_video: bool,
-    pub has_audio: bool,
-    /// true when a single stream contains both audio and video.
-    pub is_combined: bool,
-    pub filesize_approx: Option<u64>,
+/// Shown next to the title; every field is optional on some site.
+#[derive(Deserialize, Default)]
+struct YtMeta {
+    thumbnail: Option<String>,
+    /// Playlist entries only list sizes, smallest first.
+    #[serde(default)]
+    thumbnails: Option<Vec<YtThumbnail>>,
+    duration: Option<f64>,
+    uploader: Option<String>,
+    channel: Option<String>,
 }
 
-/// Metadata returned to the frontend after probing a URL.
-#[derive(Debug, serde::Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
+#[derive(Serialize)]
+pub struct Meta {
+    pub thumbnail: Option<String>,
+    pub duration: Option<f64>,
+    pub author: Option<String>,
+}
+
+impl From<YtMeta> for Meta {
+    fn from(m: YtMeta) -> Self {
+        Meta {
+            thumbnail: m.thumbnail.or_else(|| m.thumbnails.and_then(|mut t| t.pop()).map(|t| t.url)),
+            duration: m.duration,
+            author: m.channel.or(m.uploader),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct YtInfo {
+    #[serde(rename = "_type")]
+    kind: Option<String>,
+    title: Option<String>,
+    #[serde(default)]
+    formats: Vec<YtFormat>,
+    #[serde(default)]
+    entries: Vec<Option<YtEntry>>,
+    #[serde(flatten)]
+    meta: YtMeta,
+}
+
+#[derive(Serialize)]
+pub struct Entry {
+    pub url: String,
+    pub title: String,
+    #[serde(flatten)]
+    pub meta: Meta,
+}
+
+#[derive(Serialize)]
 pub struct VideoInfo {
     pub title: String,
-    /// Best-quality-first list of downloadable format options.
-    pub formats: Vec<FormatOption>,
+    /// Available video heights, best first. Empty means "whatever is best".
+    pub heights: Vec<u32>,
+    /// Non-empty when the URL is a playlist.
+    pub entries: Vec<Entry>,
+    #[serde(flatten)]
+    pub meta: Meta,
 }
 
-// ── Helpers ──────────────────────────────────────────────────────────────────
-
-fn has_video(f: &YtFormat) -> bool {
-    matches!(f.vcodec.as_deref(), Some(v) if v != "none" && !v.is_empty())
+fn heights(formats: &[YtFormat]) -> Vec<u32> {
+    let mut out: Vec<u32> = formats
+        .iter()
+        .filter(|f| f.vcodec.as_deref() != Some("none"))
+        // Storyboard thumbnails are below 144p.
+        .filter_map(|f| f.height.filter(|h| *h >= 144))
+        .collect();
+    out.sort_unstable_by(|a, b| b.cmp(a));
+    out.dedup();
+    out.truncate(6);
+    out
 }
 
-fn has_audio(f: &YtFormat) -> bool {
-    matches!(f.acodec.as_deref(), Some(a) if a != "none" && !a.is_empty())
-}
-
-fn quality_note(height: u32) -> &'static str {
-    match height {
-        h if h >= 2160 => "4K",
-        h if h >= 1440 => "2K",
-        h if h >= 1080 => "Full HD",
-        h if h >= 720 => "HD",
-        h if h >= 480 => "SD",
-        _ => "Low",
-    }
-}
-
-/// Build a curated list of format options from the raw yt-dlp format array.
-///
-/// Strategy:
-/// 1. Classify formats into combined (video+audio), video-only, audio-only.
-/// 2. Find the best audio-only format for pairing with video-only streams.
-/// 3. Build a deduplicated map keyed by height:
-///    - Prefer combined formats (simpler, no merge required).
-///    - Fall back to video+audio pairs when no combined format exists.
-///    - At each height, keep the highest-bitrate option.
-/// 4. Sort by height descending, cap at 6 entries.
-/// 5. If nothing was found, add a safe "best" fallback.
-fn build_format_options(raw: Vec<YtFormat>) -> Vec<FormatOption> {
-    let mut combined: Vec<&YtFormat> = Vec::new();
-    let mut video_only: Vec<&YtFormat> = Vec::new();
-    let mut audio_only: Vec<&YtFormat> = Vec::new();
-
-    for f in &raw {
-        // Skip formats without an ID (storyboards, manifests, etc.)
-        if f.format_id.is_none() {
-            continue;
-        }
-        let v = has_video(f);
-        let a = has_audio(f);
-        if v && a {
-            combined.push(f);
-        } else if v {
-            video_only.push(f);
-        } else if a {
-            audio_only.push(f);
-        }
-    }
-
-    // Best audio for pairing (highest abr, prefer m4a for mp4 compat).
-    let best_audio = audio_only.iter().max_by(|a, b| {
-        let abr_a = a.abr.unwrap_or(0.0);
-        let abr_b = b.abr.unwrap_or(0.0);
-        abr_a
-            .partial_cmp(&abr_b)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    // height → (FormatOption, bitrate) — track bitrate so we can keep the best.
-    let mut by_height: BTreeMap<u32, (FormatOption, f64)> = BTreeMap::new();
-
-    // Pass 1: combined formats (preferred — no merge needed).
-    for f in &combined {
-        let Some(h) = f.height.map(|v| v as u32) else {
-            continue;
-        };
-        if h == 0 {
-            continue;
-        }
-        let tbr = f.tbr.unwrap_or(0.0);
-        let fid = f.format_id.as_deref().unwrap_or("");
-
-        let should_insert = match by_height.get(&h) {
-            None => true,
-            Some((_, existing_tbr)) => tbr > *existing_tbr,
-        };
-
-        if should_insert {
-            let ext = f.ext.as_deref().unwrap_or("mp4").to_string();
-            by_height.insert(
-                h,
-                (
-                    FormatOption {
-                        format_id: fid.to_string(),
-                        label: format!("{}p", h),
-                        quality_note: quality_note(h).to_string(),
-                        height: Some(h),
-                        ext,
-                        has_video: true,
-                        has_audio: true,
-                        is_combined: true,
-                        filesize_approx: f.filesize.or(f.filesize_approx),
-                    },
-                    tbr,
-                ),
-            );
-        }
-    }
-
-    // Pass 2: video-only formats — fill heights not covered by combined.
-    if let Some(audio) = best_audio {
-        let audio_id = audio.format_id.as_deref().unwrap_or("");
-        for f in &video_only {
-            let Some(h) = f.height.map(|v| v as u32) else {
-                continue;
-            };
-            if h == 0 {
-                continue;
-            }
-            let tbr = f.tbr.unwrap_or(0.0);
-            let fid = f.format_id.as_deref().unwrap_or("");
-
-            let should_insert = match by_height.get(&h) {
-                None => true,
-                // Only replace if the existing entry is also NOT combined
-                // (never replace a combined format with a pair).
-                Some((existing, existing_tbr)) => !existing.is_combined && tbr > *existing_tbr,
-            };
-
-            if should_insert {
-                let paired_id = format!("{}+{}", fid, audio_id);
-                let ext = f.ext.as_deref().unwrap_or("mp4").to_string();
-                by_height.insert(
-                    h,
-                    (
-                        FormatOption {
-                            format_id: paired_id,
-                            label: format!("{}p", h),
-                            quality_note: quality_note(h).to_string(),
-                            height: Some(h),
-                            ext,
-                            has_video: true,
-                            has_audio: true,
-                            is_combined: false,
-                            filesize_approx: f.filesize.or(f.filesize_approx),
-                        },
-                        tbr,
-                    ),
-                );
-            }
-        }
-    }
-
-    // Collect, sort by height descending, cap at 6.
-    let mut options: Vec<FormatOption> = by_height.into_values().map(|(opt, _)| opt).collect();
-    options.sort_by(|a, b| b.height.cmp(&a.height));
-    options.truncate(6);
-
-    // Fallback: if we found nothing, use yt-dlp's native "best" selector.
-    if options.is_empty() {
-        options.push(FormatOption {
-            format_id: "bestvideo+bestaudio/best".to_string(),
-            label: "Best".to_string(),
-            quality_note: "Auto".to_string(),
-            height: None,
-            ext: "mp4".to_string(),
-            has_video: true,
-            has_audio: true,
-            is_combined: true,
-            filesize_approx: None,
-        });
-    }
-
-    options
-}
-
-// ── Public API ───────────────────────────────────────────────────────────────
-
-pub async fn fetch_formats(app: &AppHandle, url: &str) -> Result<VideoInfo> {
-    let output = app
-        .shell()
-        .sidecar("yt-dlp")
-        .context("yt-dlp sidecar not found")?
-        .args([
-            "--dump-single-json",
-            "--no-playlist",
-            "--quiet",
-            "--js-runtimes",
-            "node",
+fn parse(json: &[u8]) -> Result<VideoInfo, String> {
+    let info: YtInfo = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+    let title = info.title.unwrap_or_default();
+    let entries: Vec<Entry> = info
+        .entries
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some((e.url.filter(|u| u.starts_with("http"))?, e.title, e.meta)))
+        .enumerate()
+        .map(|(i, (url, name, meta))| Entry {
             url,
-        ])
+            meta: meta.into(),
+            title: name.unwrap_or_else(|| format!("{title} {}", i + 1)),
+        })
+        .collect();
+    if info.kind.as_deref() == Some("playlist") && entries.is_empty() {
+        return Err("err.emptylist".into());
+    }
+    Ok(VideoInfo { heights: heights(&info.formats), title, entries, meta: info.meta.into() })
+}
+
+/// Where the probe of a queue item is kept. The id comes from the webview, so it
+/// is checked before it becomes part of a path.
+pub fn info_file(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err("Invalid id".into());
+    }
+    let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    Ok(dir.join("info").join(format!("{id}.json")))
+}
+
+pub async fn fetch_formats(app: &AppHandle, id: &str, url: &str) -> Result<VideoInfo, String> {
+    let cache = info_file(app, id)?;
+    let _ = std::fs::remove_file(&cache);
+    let deps = deps::ensure(app).await?;
+    let out = deps::ytdlp(&deps)
+        .args(["--dump-single-json", "--flat-playlist", "--playlist-end", PLAYLIST_LIMIT])
+        .args(["--quiet", "--", url])
         .output()
         .await
-        .context("Failed to run yt-dlp")?;
+        .map_err(|e| e.to_string())?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("yt-dlp failed: {}", stderr.trim());
+    if !out.status.success() {
+        return Err(deps::explain(&String::from_utf8_lossy(&out.stderr)));
     }
 
-    let info: YtInfo =
-        serde_json::from_slice(&output.stdout).context("Failed to parse yt-dlp JSON")?;
+    let info = parse(&out.stdout)?;
+    if info.entries.is_empty() {
+        // Best effort: without the file the download analyses the URL again.
+        if let Some(dir) = cache.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&cache, &out.stdout);
+    }
+    Ok(info)
+}
 
-    let formats = build_format_options(info.formats.unwrap_or_default());
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    Ok(VideoInfo {
-        title: info.title.unwrap_or_else(|| "Unknown title".into()),
-        formats,
-    })
+    #[test]
+    fn lists_unique_video_heights_best_first() {
+        let f = |height, vcodec: &str| YtFormat { height, vcodec: Some(vcodec.into()) };
+        let formats = [
+            f(Some(27), "none"),
+            f(Some(360), "avc1"),
+            f(Some(1080), "vp9"),
+            f(Some(1080), "avc1"),
+            f(None, "none"),
+        ];
+        assert_eq!(heights(&formats), [1080, 360]);
+    }
+
+    #[test]
+    fn reads_playlist_entries() {
+        let json = br#"{"_type":"playlist","title":"L","entries":[
+            {"url":"https://a/1","title":"One"}, null, {"url":"https://a/2"}]}"#;
+        let info = parse(json).unwrap();
+        let got: Vec<_> = info.entries.iter().map(|e| (e.url.as_str(), e.title.as_str())).collect();
+        assert_eq!(got, [("https://a/1", "One"), ("https://a/2", "L 2")]);
+        assert!(parse(br#"{"_type":"playlist","entries":[]}"#).is_err());
+    }
 }

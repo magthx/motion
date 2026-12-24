@@ -1,25 +1,17 @@
-// Shared types for the multi-download queue.
+import type { Meta, Progress } from "./tauri";
 
-import type { CompletePayload, ProgressPayload, FormatOption } from "./tauri";
+export type Phase = "fetching" | "ready" | "queued" | "downloading" | "done" | "error";
 
-export type QueueItemPhase =
-  | "idle"
-  | "fetching"
-  | "ready"
-  | "queued"
-  | "downloading"
-  | "done"
-  | "error";
-
-export interface QueueItem {
+export interface QueueItem extends Meta {
   id: string;
   url: string;
-  phase: QueueItemPhase;
-  title: string | null;
-  formats: FormatOption[];
-  selectedFormat: FormatOption | null;
-  isAutoSelected: boolean;
-  progress: ProgressPayload | null;
-  result: CompletePayload | null;
-  errorMsg: string | null;
+  phase: Phase;
+  title: string;
+  heights: number[];
+  /** `null` = best available. */
+  height: number | null;
+  progress: Progress | null;
+  filename: string;
+  path: string;
+  errorMsg: string;
 }

@@ -1,517 +1,182 @@
-// useQueue — multi-download queue orchestration hook.
-//
-// Manages an array of QueueItem states via useReducer, runs one
-// download at a time through the Tauri backend, and auto-advances
-// through the queue when each item completes.
-//
-// EVENT LISTENER DESIGN (preserved from useDownload):
-//   Listeners are registered lazily right before each download starts
-//   and torn down on completion/error/cancel so that Tauri IPC is
-//   guaranteed to be initialized.
+// Download queue: probes URLs, then runs up to MAX_PARALLEL downloads at once.
 
-import { useCallback, useEffect, useReducer, useRef } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import {
-  type CompletePayload,
-  type ErrorPayload,
-  type ProgressPayload,
-  cancelDownload,
-  fetchFormats,
-  getDownloadsDir,
-  startDownload,
-  selectDirectory,
-  isTauri,
-  type FormatOption,
-} from "../lib/tauri";
-import type { QueueItem, QueueItemPhase } from "../lib/types";
+import * as api from "../lib/tauri";
+import type { QueueItem } from "../lib/types";
 
-// ── State ────────────────────────────────────────────────────────────────────
+const MAX_PARALLEL = 2;
+const DIR_KEY = "motion_save_dir";
+const HEIGHT_KEY = "motion_preferred_height";
+/** Playlist entries are not probed one by one, so they offer the usual heights. */
+const PLAYLIST_HEIGHTS = [2160, 1440, 1080, 720, 480, 360];
 
-interface QueueState {
-  items: QueueItem[];
-  activeId: string | null;
-  saveDir: string;
-  isRunning: boolean;
+const blankItem = (id: string, url: string): QueueItem => ({
+  id, url, phase: "fetching", title: "", heights: [], height: null,
+  progress: null, filename: "", path: "", errorMsg: "",
+  thumbnail: null, duration: null, author: null,
+});
+
+const preferredHeight = () => Number(localStorage.getItem(HEIGHT_KEY)) || null;
+
+/** The preferred height, else the closest lower one, else the best. */
+function pickHeight(heights: number[]): number | null {
+  const preferred = preferredHeight() ?? Infinity;
+  return heights.find((h) => h <= preferred) ?? heights[0] ?? null;
 }
-
-// ── Actions ──────────────────────────────────────────────────────────────────
-
-type QueueAction =
-  | { type: "FETCH_START"; id: string; url: string }
-  | { type: "FETCH_OK"; id: string; title: string; formats: FormatOption[]; selectedFormat: FormatOption }
-  | { type: "FETCH_ERR"; id: string; msg: string }
-  | { type: "SELECT_FORMAT"; id: string; format: FormatOption }
-  | { type: "REMOVE_ITEM"; id: string }
-  | { type: "START_QUEUE" }
-  | { type: "DOWNLOAD_START"; id: string }
-  | { type: "PROGRESS"; payload: ProgressPayload }
-  | { type: "COMPLETE"; payload: CompletePayload }
-  | { type: "DOWNLOAD_ERROR"; msg: string }
-  | { type: "CANCEL_ACTIVE" }
-  | { type: "STOP_QUEUE" }
-  | { type: "SET_SAVE_DIR"; path: string }
-  | { type: "RETRY_ITEM"; id: string };
-
-// ── Helpers ──────────────────────────────────────────────────────────────────
-
-const initial: QueueState = {
-  items: [],
-  activeId: null,
-  saveDir: "",
-  isRunning: false,
-};
-
-function updateItem(
-  items: QueueItem[],
-  id: string,
-  patch: Partial<QueueItem>,
-): QueueItem[] {
-  return items.map((item) =>
-    item.id === id ? { ...item, ...patch } : item,
-  );
-}
-
-/** Create a fresh QueueItem or reset an existing one into `fetching`. */
-function upsertFetching(
-  items: QueueItem[],
-  id: string,
-  url: string,
-): QueueItem[] {
-  const blank: Partial<QueueItem> = {
-    url,
-    phase: "fetching" as QueueItemPhase,
-    errorMsg: null,
-    title: null,
-    formats: [],
-    selectedFormat: null,
-    isAutoSelected: false,
-    progress: null,
-    result: null,
-  };
-
-  if (items.some((i) => i.id === id)) {
-    return updateItem(items, id, blank);
-  }
-
-  return [
-    ...items,
-    {
-      id,
-      url,
-      phase: "fetching",
-      title: null,
-      formats: [],
-      selectedFormat: null,
-      isAutoSelected: false,
-      progress: null,
-      result: null,
-      errorMsg: null,
-    },
-  ];
-}
-
-// ── Reducer ──────────────────────────────────────────────────────────────────
-
-function determineBestFormat(formats: FormatOption[], preferredHeight: number | null): FormatOption {
-  if (formats.length === 0) throw new Error("No formats");
-  if (preferredHeight === null) return formats[0]; // best available
-
-  // 1. Exact match
-  const exact = formats.find(f => f.height === preferredHeight);
-  if (exact) return exact;
-
-  // 2. Closest lower quality
-  const lower = formats
-    .filter(f => f.height !== null && f.height < preferredHeight)
-    .sort((a, b) => (b.height as number) - (a.height as number));
-  if (lower.length > 0) return lower[0];
-
-  // 3. Closest higher quality
-  const higher = formats
-    .filter(f => f.height !== null && f.height > preferredHeight)
-    .sort((a, b) => (a.height as number) - (b.height as number));
-  if (higher.length > 0) return higher[0];
-
-  // 4. Fallback to best available
-  return formats[0];
-}
-
-function reducer(state: QueueState, action: QueueAction): QueueState {
-  switch (action.type) {
-    // ── Probing lifecycle ────────────────────────────────────────────────
-    case "FETCH_START":
-      return {
-        ...state,
-        items: upsertFetching(state.items, action.id, action.url),
-      };
-
-    case "FETCH_OK": {
-      // Auto-queue if the queue runner is already active.
-      const phase: QueueItemPhase = state.isRunning ? "queued" : "ready";
-      return {
-        ...state,
-        items: updateItem(state.items, action.id, {
-          phase,
-          title: action.title,
-          formats: action.formats,
-          selectedFormat: action.selectedFormat,
-          isAutoSelected: true,
-        }),
-      };
-    }
-
-    case "FETCH_ERR":
-      return {
-        ...state,
-        items: updateItem(state.items, action.id, {
-          phase: "error",
-          errorMsg: action.msg,
-        }),
-      };
-
-    // ── Per-item controls ────────────────────────────────────────────────
-    case "SELECT_FORMAT":
-      return {
-        ...state,
-        items: updateItem(state.items, action.id, {
-          selectedFormat: action.format,
-          isAutoSelected: false,
-        }),
-      };
-
-    case "REMOVE_ITEM":
-      return {
-        ...state,
-        items: state.items.filter((i) => i.id !== action.id),
-      };
-
-    case "RETRY_ITEM":
-      return {
-        ...state,
-        items: updateItem(state.items, action.id, {
-          phase: "idle",
-          errorMsg: null,
-          progress: null,
-          result: null,
-        }),
-      };
-
-    // ── Queue lifecycle ──────────────────────────────────────────────────
-    case "START_QUEUE":
-      return {
-        ...state,
-        isRunning: true,
-        items: state.items.map((item) =>
-          item.phase === "ready"
-            ? { ...item, phase: "queued" as QueueItemPhase }
-            : item,
-        ),
-      };
-
-    case "DOWNLOAD_START":
-      return {
-        ...state,
-        activeId: action.id,
-        items: updateItem(state.items, action.id, {
-          phase: "downloading",
-          progress: null,
-        }),
-      };
-
-    case "PROGRESS":
-      if (!state.activeId) return state;
-      return {
-        ...state,
-        items: updateItem(state.items, state.activeId, {
-          progress: action.payload,
-        }),
-      };
-
-    case "COMPLETE":
-      if (!state.activeId) return state;
-      return {
-        ...state,
-        activeId: null,
-        items: updateItem(state.items, state.activeId, {
-          phase: "done",
-          result: action.payload,
-        }),
-      };
-
-    case "DOWNLOAD_ERROR":
-      if (!state.activeId) return state;
-      return {
-        ...state,
-        activeId: null,
-        items: updateItem(state.items, state.activeId, {
-          phase: "error",
-          errorMsg: action.msg,
-        }),
-      };
-
-    case "CANCEL_ACTIVE":
-      return {
-        ...state,
-        activeId: null,
-        isRunning: false,
-        items: state.items.map((item) => {
-          if (item.id === state.activeId) {
-            return {
-              ...item,
-              phase: "error" as QueueItemPhase,
-              errorMsg: "Cancelled by user.",
-            };
-          }
-          // Un-queue pending items back to ready.
-          if (item.phase === "queued") {
-            return { ...item, phase: "ready" as QueueItemPhase };
-          }
-          return item;
-        }),
-      };
-
-    case "STOP_QUEUE":
-      return { ...state, isRunning: false };
-
-    case "SET_SAVE_DIR":
-      return { ...state, saveDir: action.path };
-
-    default:
-      return state;
-  }
-}
-
-// ── Hook ─────────────────────────────────────────────────────────────────────
 
 export function useQueue() {
-  const [state, dispatch] = useReducer(reducer, initial);
-  const unlistenRef = useRef<Array<() => void>>([]);
-  const startingRef = useRef(false);
+  const [items, setItems] = useState<QueueItem[]>([]);
+  const [isRunning, setRunning] = useState(false);
+  const [saveDir, setSaveDir] = useState("");
+  const [setupStatus, setSetupStatus] = useState("");
+  const [signedIn, setSignedIn] = useState(false);
 
-  // ── Load saved directory on mount ──────────────────────────────────────
+  const patch = useCallback((id: string, changes: Partial<QueueItem>) => {
+    setItems((all) => all.map((i) => (i.id === id ? { ...i, ...changes } : i)));
+  }, []);
+
   useEffect(() => {
-    const init = async () => {
-      const stored = localStorage.getItem("motion_save_dir");
-      if (stored) {
-        dispatch({ type: "SET_SAVE_DIR", path: stored });
-      } else {
-        try {
-          const dir = await getDownloadsDir();
-          localStorage.setItem("motion_save_dir", dir);
-          dispatch({ type: "SET_SAVE_DIR", path: dir });
-        } catch {
-          dispatch({ type: "SET_SAVE_DIR", path: "Downloads" });
-        }
-      }
-    };
-    init();
-  }, []);
+    if (!api.isTauri) return;
+    const unlisten = [
+      listen<api.Progress>("download:progress", (e) => patch(e.payload.id, { progress: e.payload })),
+      listen<string>("setup:status", (e) => setSetupStatus(e.payload)),
+      listen<boolean>("youtube:session", (e) => setSignedIn(e.payload)),
+    ];
+    // Listen first, so no setup message is missed.
+    Promise.all(unlisten).then(() => api.setup()).catch(() => {});
 
-  // ── Listener management ────────────────────────────────────────────────
-  const releaseListeners = useCallback(() => {
-    const fns = unlistenRef.current;
-    unlistenRef.current = [];
-    fns.forEach((fn) => fn());
-  }, []);
+    api.youtubeSignedIn().then(setSignedIn).catch(console.error);
 
-  // ── Start a single download (called by the queue runner) ───────────────
-  const startItemDownload = useCallback(
-    async (item: QueueItem) => {
-      if (!item.selectedFormat) return;
+    const stored = localStorage.getItem(DIR_KEY);
+    if (stored) setSaveDir(stored);
+    else api.getDownloadsDir().then(setSaveDir).catch(console.error);
 
-      dispatch({ type: "DOWNLOAD_START", id: item.id });
+    return () => unlisten.forEach((p) => p.then((fn) => fn()));
+  }, [patch]);
 
-      if (!isTauri) {
-        dispatch({
-          type: "DOWNLOAD_ERROR",
-          msg: "Tauri IPC is not available. Please run Motion as a desktop app.",
-        });
-        return;
-      }
-
+  const probe = useCallback(
+    async (id: string, url: string) => {
+      const blank = blankItem(id, url);
+      setItems((all) =>
+        all.some((i) => i.id === id) ? all.map((i) => (i.id === id ? blank : i)) : [...all, blank],
+      );
       try {
-        const [unProg, unComp, unErr] = await Promise.all([
-          listen<ProgressPayload>("download:progress", (e) => {
-            dispatch({ type: "PROGRESS", payload: e.payload });
-          }),
-          listen<CompletePayload>("download:complete", (e) => {
-            releaseListeners();
-            dispatch({ type: "COMPLETE", payload: e.payload });
-          }),
-          listen<ErrorPayload>("download:error", (e) => {
-            releaseListeners();
-            dispatch({ type: "DOWNLOAD_ERROR", msg: e.payload.message });
-          }),
-        ]);
+        const { title, heights, entries, thumbnail, duration, author } = await api.fetchFormats(id, url);
+        const meta = { thumbnail, duration, author };
+        if (!entries.length) {
+          patch(id, { phase: "ready", title, heights, height: pickHeight(heights), ...meta });
+          return;
+        }
+        // A playlist row turns into one row per video, in place.
+        const videos = entries.map((entry): QueueItem => ({
+          ...blankItem(crypto.randomUUID(), entry.url),
+          phase: "ready",
+          title: entry.title,
+          thumbnail: entry.thumbnail,
+          duration: entry.duration,
+          author: entry.author,
+          heights: PLAYLIST_HEIGHTS,
+          height: preferredHeight(),
+        }));
+        setItems((all) => all.flatMap((i) => (i.id === id ? videos : [i])));
+      } catch (e) {
+        patch(id, { phase: "error", errorMsg: String(e) });
+      }
+    },
+    [patch],
+  );
 
-        unlistenRef.current = [unProg, unComp, unErr];
-
-        const outDir = state.saveDir || (await getDownloadsDir());
-        await startDownload(
-          item.url,
-          item.selectedFormat.formatId,
-          outDir,
-          item.title || "Unknown Video",
-          item.selectedFormat.ext
+  const download = useCallback(
+    async ({ id, url, height, title }: QueueItem) => {
+      patch(id, { phase: "downloading", progress: null });
+      // A cancelled item already left "downloading"; its late result is ignored.
+      const finish = (changes: Partial<QueueItem>) =>
+        setItems((all) =>
+          all.map((i) => (i.id === id && i.phase === "downloading" ? { ...i, ...changes } : i)),
         );
-      } catch (e) {
-        releaseListeners();
-        dispatch({ type: "DOWNLOAD_ERROR", msg: String(e) });
-      }
-    },
-    [state.saveDir, releaseListeners],
-  );
-
-  // ── Queue runner ───────────────────────────────────────────────────────
-  // When the queue is running and no download is active, start the next
-  // queued item.  Uses a ref guard to prevent double-starts.
-  useEffect(() => {
-    if (!state.isRunning || state.activeId || startingRef.current) return;
-
-    const next = state.items.find((i) => i.phase === "queued");
-    if (next) {
-      startingRef.current = true;
-      startItemDownload(next).finally(() => {
-        startingRef.current = false;
-      });
-    } else {
-      // Nothing left to download; stop the queue unless items are still
-      // being probed (they'll auto-queue via FETCH_OK when isRunning).
-      const hasFetching = state.items.some((i) => i.phase === "fetching");
-      if (!hasFetching) {
-        dispatch({ type: "STOP_QUEUE" });
-      }
-    }
-  }, [state.isRunning, state.activeId, state.items, startItemDownload]);
-
-  // ── Public actions ─────────────────────────────────────────────────────
-
-  const probeUrl = useCallback(async (id: string, url: string) => {
-    dispatch({ type: "FETCH_START", id, url });
-    try {
-      const info = await fetchFormats(url);
-      if (info.formats.length === 0) {
-        dispatch({
-          type: "FETCH_ERR",
-          id,
-          msg: "No supported media formats found.",
-        });
-      } else {
-        const rawPref = localStorage.getItem("motion_preferred_height");
-        const prefHeight = rawPref ? parseInt(rawPref, 10) : null;
-        const selectedFormat = determineBestFormat(info.formats, prefHeight);
-        dispatch({
-          type: "FETCH_OK",
-          id,
-          title: info.title,
-          formats: info.formats,
-          selectedFormat,
-        });
-      }
-    } catch (e) {
-      dispatch({ type: "FETCH_ERR", id, msg: String(e) });
-    }
-  }, []);
-
-  const selectFormat = useCallback((id: string, format: FormatOption) => {
-    if (format.height !== null) {
-      localStorage.setItem("motion_preferred_height", format.height.toString());
-    }
-    dispatch({ type: "SELECT_FORMAT", id, format });
-  }, []);
-
-  const removeItem = useCallback((id: string) => {
-    dispatch({ type: "REMOVE_ITEM", id });
-  }, []);
-
-  const retryItem = useCallback(
-    async (id: string) => {
-      const item = state.items.find((i) => i.id === id);
-      if (!item?.url) return;
-      // Re-probe from scratch.
-      dispatch({ type: "FETCH_START", id, url: item.url });
       try {
-        const info = await fetchFormats(item.url);
-        if (info.formats.length === 0) {
-          dispatch({
-            type: "FETCH_ERR",
-            id,
-            msg: "No supported media formats found.",
-          });
-        } else {
-          const rawPref = localStorage.getItem("motion_preferred_height");
-          const prefHeight = rawPref ? parseInt(rawPref, 10) : null;
-          const selectedFormat = determineBestFormat(info.formats, prefHeight);
-          dispatch({
-            type: "FETCH_OK",
-            id,
-            title: info.title,
-            formats: info.formats,
-            selectedFormat,
-          });
-        }
+        const { filename, path } = await api.startDownload({ id, url, height, title, outDir: saveDir });
+        finish({ phase: "done", filename, path });
       } catch (e) {
-        dispatch({ type: "FETCH_ERR", id, msg: String(e) });
+        finish({ phase: "error", errorMsg: String(e) });
       }
     },
-    [state.items],
+    [patch, saveDir],
   );
 
-  const startQueue = useCallback(() => {
-    dispatch({ type: "START_QUEUE" });
+  // Queue runner: fill free slots; stop once nothing is left or still being probed.
+  useEffect(() => {
+    if (!isRunning) return;
+    // Items that finish probing while the queue runs join it.
+    if (items.some((i) => i.phase === "ready")) {
+      setItems((all) => all.map((i) => (i.phase === "ready" ? { ...i, phase: "queued" } : i)));
+      return;
+    }
+    const active = items.filter((i) => i.phase === "downloading").length;
+    const next = items.find((i) => i.phase === "queued");
+    if (next && active < MAX_PARALLEL) download(next);
+    else if (!next && !active && !items.some((i) => i.phase === "fetching")) setRunning(false);
+  }, [isRunning, items, download]);
+
+  const cancel = useCallback(() => {
+    api.cancelDownloads().catch(console.error);
+    setRunning(false);
+    setItems((all) =>
+      all.map((i) => {
+        if (i.phase === "downloading") return { ...i, phase: "error", errorMsg: "err.cancelled" };
+        if (i.phase === "queued") return { ...i, phase: "ready" };
+        return i;
+      }),
+    );
   }, []);
 
-  const cancelActive = useCallback(() => {
-    cancelDownload().catch(() => {});
-    releaseListeners();
-    dispatch({ type: "CANCEL_ACTIVE" });
-  }, [releaseListeners]);
+  const selectHeight = useCallback(
+    (id: string, height: number) => {
+      localStorage.setItem(HEIGHT_KEY, String(height));
+      patch(id, { height });
+    },
+    [patch],
+  );
+
+  const cancelOne = useCallback(
+    (id: string) => {
+      api.cancelDownload(id).catch(console.error);
+      patch(id, { phase: "error", errorMsg: "err.cancelled" });
+    },
+    [patch],
+  );
+
+  const remove = useCallback((id: string) => {
+    // Removing a row also stops its download (a no-op if it has none).
+    api.cancelDownload(id).catch(console.error);
+    setItems((all) => all.filter((i) => i.id !== id));
+  }, []);
+
+  /** Queues every link found in a piece of text; returns how many. */
+  const addUrls = useCallback(
+    (text: string) => {
+      const urls = [...new Set(text.match(/https?:\/\/[^\s<>"]+/g) ?? [])];
+      urls.forEach((url) => probe(crypto.randomUUID(), url));
+      return urls.length;
+    },
+    [probe],
+  );
+
+  const clearDone = useCallback(() => setItems((all) => all.filter((i) => i.phase !== "done")), []);
 
   const changeSaveDir = useCallback(async () => {
-    try {
-      const dir = await selectDirectory();
-      if (dir) {
-        localStorage.setItem("motion_save_dir", dir);
-        dispatch({ type: "SET_SAVE_DIR", path: dir });
-      }
-    } catch (e) {
-      console.error("Failed to select directory:", e);
-    }
+    const dir = await api.selectDirectory();
+    if (!dir) return;
+    localStorage.setItem(DIR_KEY, dir);
+    setSaveDir(dir);
   }, []);
 
-  const getItem = useCallback(
-    (id: string): QueueItem | null => {
-      return state.items.find((i) => i.id === id) ?? null;
-    },
-    [state.items],
-  );
-
-  // ── Derived values ─────────────────────────────────────────────────────
-  const readyCount = state.items.filter((i) => i.phase === "ready").length;
-  const doneCount = state.items.filter((i) => i.phase === "done").length;
-  const activeCount = state.items.filter(
-    (i) => i.phase === "queued" || i.phase === "downloading",
-  ).length;
+  const start = useCallback(() => setRunning(true), []);
 
   return {
-    items: state.items,
-    activeId: state.activeId,
-    saveDir: state.saveDir,
-    isRunning: state.isRunning,
-    hasReadyItems: readyCount > 0,
-    readyCount,
-    doneCount,
-    activeCount,
-    totalCount: state.items.length,
-
-    getItem,
-    probeUrl,
-    selectFormat,
-    removeItem,
-    retryItem,
-    startQueue,
-    cancelActive,
-    changeSaveDir,
+    items, isRunning, saveDir, setupStatus, signedIn,
+    probe, addUrls, clearDone, selectHeight, remove, start, cancel, cancelOne, changeSaveDir,
   };
 }
 
