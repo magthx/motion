@@ -12,7 +12,11 @@
   <img src="docs/screenshot-es.png" alt="Motion" width="760">
 </div>
 
-**Descarga:** los instaladores se publicarán en la página de [Releases](https://github.com/magthx/motion/releases). Mientras tanto, [compílalo desde el código](#desarrollo).
+### [⬇ Descargar Motion 0.2.0 para Windows](https://github.com/magthx/motion/releases/download/v0.2.0/Motion_0.2.0_x64-setup.exe)
+
+Cerca de 1 MB · Windows 10/11 de 64 bits · [todas las versiones](https://github.com/magthx/motion/releases/latest)
+
+El instalador no está firmado: si SmartScreen avisa, elige **Más información → Ejecutar de todas formas**.
 
 ## Características
 

@@ -12,7 +12,11 @@
   <img src="docs/screenshot-zh.png" alt="Motion" width="760">
 </div>
 
-**下载：** 安装包将发布在 [Releases](https://github.com/magthx/motion/releases) 页面。在此之前，请[从源码构建](#开发)。
+### [⬇ 下载 Windows 版 Motion 0.2.0](https://github.com/magthx/motion/releases/download/v0.2.0/Motion_0.2.0_x64-setup.exe)
+
+约 1 MB · Windows 10/11 64 位 · [所有版本](https://github.com/magthx/motion/releases/latest)
+
+安装包未做代码签名：如果 SmartScreen 弹出提示，请选择 **更多信息 → 仍要运行**。
 
 ## 功能特点
 
