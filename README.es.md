@@ -1,8 +1,26 @@
-# Motion
+<div align="center">
+  <img src="docs/logo.png" alt="Motion" width="96">
+  <h1>Motion</h1>
+  <p>Pega un enlace, elige la calidad y descarga. Un descargador de videos diminuto que no necesita configuración.</p>
+  <p>
+    <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue">
+    <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-0078D4">
+    <img alt="Built with Tauri" src="https://img.shields.io/badge/built%20with-Tauri%202-24C8DB">
+    <img alt="Rust" src="https://img.shields.io/badge/Rust-000000?logo=rust">
+  </p>
+  <p><a href="README.md">English</a> · <b>Español</b> · <a href="README.zh.md">中文</a></p>
+  <img src="docs/screenshot-es.png" alt="Motion" width="760">
+</div>
 
-[English](README.md) · [Español](README.es.md) · [中文](README.zh.md)
+**Descarga:** los instaladores se publicarán en la página de [Releases](https://github.com/magthx/motion/releases). Mientras tanto, [compílalo desde el código](#desarrollo).
 
-Descargador de videos de escritorio, pequeño y sin configuración. Está hecho con [Tauri](https://tauri.app) y React, y usa [yt-dlp](https://github.com/yt-dlp/yt-dlp) por debajo.
+## Características
+
+- **Instalador de ~1 MB**, sin nada más que instalar
+- Videos y **listas de reproducción**, hasta 4K
+- Descargas en paralelo y cancelación por video
+- **Inicio de sesión en YouTube** dentro de la app cuando pide comprobar que no eres un bot
+- English, Español, 中文 · modo claro y oscuro
 
 ## Instalar
 
@@ -78,3 +96,7 @@ src-tauri/src/
 ## Uso responsable
 
 Descarga solo contenido propio, con licencia libre o para el que tengas permiso, y respeta los términos de cada sitio.
+
+## Licencia
+
+[MIT](LICENSE). yt-dlp, QuickJS y ffmpeg se descargan de sus propios proyectos y conservan sus licencias.

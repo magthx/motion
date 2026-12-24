@@ -3,6 +3,8 @@ name = "motion"
 version = "0.2.0"
 description = "Motion — desktop video downloader"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/magthx/motion"
 
 [lib]
 name = "motion_lib"

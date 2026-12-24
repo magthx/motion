@@ -1,8 +1,26 @@
-# Motion
+<div align="center">
+  <img src="docs/logo.png" alt="Motion" width="96">
+  <h1>Motion</h1>
+  <p>粘贴链接，选择画质，开始下载。小巧、免配置的视频下载工具。</p>
+  <p>
+    <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue">
+    <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-0078D4">
+    <img alt="Built with Tauri" src="https://img.shields.io/badge/built%20with-Tauri%202-24C8DB">
+    <img alt="Rust" src="https://img.shields.io/badge/Rust-000000?logo=rust">
+  </p>
+  <p><a href="README.md">English</a> · <a href="README.es.md">Español</a> · <b>中文</b></p>
+  <img src="docs/screenshot-zh.png" alt="Motion" width="760">
+</div>
 
-[English](README.md) · [Español](README.es.md) · [中文](README.zh.md)
+**下载：** 安装包将发布在 [Releases](https://github.com/magthx/motion/releases) 页面。在此之前，请[从源码构建](#开发)。
 
-小巧、免配置的桌面视频下载工具。基于 [Tauri](https://tauri.app) 和 React 开发，底层使用 [yt-dlp](https://github.com/yt-dlp/yt-dlp)。
+## 功能特点
+
+- **安装包约 1 MB**，无需安装其他软件
+- 支持单个视频和**播放列表**，最高 4K
+- 并行下载，可单独取消
+- YouTube 要求验证时，可直接**在应用内登录**
+- English、Español、中文 · 浅色与深色模式
 
 ## 安装
 
@@ -63,3 +81,7 @@ cd src-tauri && cargo test
 ## 合理使用
 
 请仅下载您本人拥有、采用自由许可或已获授权的内容，并遵守各网站的服务条款。
+
+## 许可证
+
+[MIT](LICENSE)。yt-dlp、QuickJS 和 ffmpeg 从各自项目下载，并遵循各自的许可证。

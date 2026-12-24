@@ -1,8 +1,26 @@
-# Motion
+<div align="center">
+  <img src="docs/logo.png" alt="Motion" width="96">
+  <h1>Motion</h1>
+  <p>Paste a link, pick a quality, download. A tiny video downloader that needs no setup.</p>
+  <p>
+    <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue">
+    <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-0078D4">
+    <img alt="Built with Tauri" src="https://img.shields.io/badge/built%20with-Tauri%202-24C8DB">
+    <img alt="Rust" src="https://img.shields.io/badge/Rust-000000?logo=rust">
+  </p>
+  <p><b>English</b> · <a href="README.es.md">Español</a> · <a href="README.zh.md">中文</a></p>
+  <img src="docs/screenshot-en.png" alt="Motion" width="760">
+</div>
 
-[English](README.md) · [Español](README.es.md) · [中文](README.zh.md)
+**Download:** installers will be published on the [Releases](https://github.com/magthx/motion/releases) page. Until then, [build it from source](#development).
 
-A small desktop video downloader that needs no setup. Built with [Tauri](https://tauri.app) and React, powered by [yt-dlp](https://github.com/yt-dlp/yt-dlp).
+## Features
+
+- **~1 MB installer**, nothing else to install
+- Videos and **playlists**, up to 4K
+- Parallel downloads, per-video cancel
+- **YouTube sign-in** inside the app when asked to prove you are not a bot
+- English, Español, 中文 · light and dark mode
 
 ## Install
 
@@ -78,3 +96,7 @@ src-tauri/src/
 ## Responsible use
 
 Only download content that is yours, freely licensed or that you have permission for, and respect each site's terms.
+
+## License
+
+[MIT](LICENSE). yt-dlp, QuickJS and ffmpeg are downloaded from their own projects and keep their own licenses.
